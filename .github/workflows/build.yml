@@ -1,0 +1,20 @@
+name: Build IPA
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          mkdir -p Payload/BandNav.app
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 App.swift -o Payload/BandNav.app/BandNav
+          cp Info.plist Payload/BandNav.app/Info.plist
+          chmod +x Payload/BandNav.app/BandNav
+          zip -r BandNav.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BandNav-IPA
+          path: BandNav.ipa
