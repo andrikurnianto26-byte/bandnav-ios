@@ -10,7 +10,7 @@ jobs:
       - name: Compile
         run: |
           mkdir -p Payload/BandNav.app
-          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 App.swift -o Payload/BandNav.app/BandNav
+          xcrun -sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.0 App.swift -o Payload/BandNav.app/BandNav
           cp Info.plist Payload/BandNav.app/Info.plist
           chmod +x Payload/BandNav.app/BandNav
           zip -r BandNav.ipa Payload
