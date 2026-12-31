@@ -182,7 +182,7 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         for threshold in [200, 100, 50] {
             if distToTurn <= Double(threshold), !notifiedThresholds.contains(threshold) {
                 notifiedThresholds.insert(threshold)
-                sendNotification("\(threshold) m lagi: \(instruction)")
+                sendNotification(title: "\(arrow(for: instruction)) \(threshold) m lagi", body: instruction)
                 break
             }
         }
@@ -205,17 +205,29 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func showCurrentStep() {
         guard stepIndex < steps.count else {
             instruction = "Sampai tujuan"; distanceText = ""
-            sendNotification("Sampai tujuan"); return
+            sendNotification(title: "🏁 Sampai tujuan", body: "Kamu sudah sampai"); return
         }
         instruction = steps[stepIndex].instructions
         distanceText = formatDistance(steps[stepIndex].distance)
         notifiedThresholds = Set([200, 100, 50].filter { Double($0) >= steps[stepIndex].distance })
-        sendNotification("\(distanceText) lagi: \(instruction)", delay: 5)
+        sendNotification(title: "\(arrow(for: instruction)) \(distanceText) lagi", body: instruction, delay: 5)
     }
 
-    private func sendNotification(_ text: String, delay: TimeInterval = 0) {
+    private func arrow(for text: String) -> String {
+        let t = text.lowercased()
+        if t.contains("putar balik") || t.contains("u-turn") { return "↩️" }
+        if t.contains("bundaran") || t.contains("roundabout") { return "🔄" }
+        if t.contains("sedikit") && t.contains("kanan") { return "↗️" }
+        if t.contains("sedikit") && t.contains("kiri") { return "↖️" }
+        if t.contains("kanan") || t.contains("right") { return "➡️" }
+        if t.contains("kiri") || t.contains("left") { return "⬅️" }
+        if t.contains("sampai") || t.contains("tujuan") { return "🏁" }
+        return "⬆️"
+    }
+
+    private func sendNotification(title: String, body: String, delay: TimeInterval = 0) {
         let content = UNMutableNotificationContent()
-        content.title = "BandNav"; content.body = text; content.sound = .default
+        content.title = title; content.body = body; content.sound = .default
         let trigger = delay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false) : nil
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger))
