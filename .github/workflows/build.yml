@@ -12,6 +12,9 @@ jobs:
           mkdir -p Payload/BandNav.app
           xcrun -sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.0 App.swift -o Payload/BandNav.app/BandNav
           cp Info.plist Payload/BandNav.app/Info.plist
+                    sips -z 180 180 icon.png --out Payload/BandNav.app/AppIcon60x60@3x.png
+          sips -z 120 120 icon.png --out Payload/BandNav.app/AppIcon60x60@2x.png
+          sips -z 1024 1024 icon.png --out Payload/BandNav.app/AppIcon1024.png
           chmod +x Payload/BandNav.app/BandNav
           zip -r BandNav.ipa Payload
       - uses: actions/upload-artifact@v4
