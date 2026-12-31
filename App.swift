@@ -18,6 +18,13 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var remainingText = "- km"
     @Published var speedText = "0"
     @Published var isNavigating = false
+        @Published var isMotorMode = true
+    @Published var routePolyline: MKPolyline?
+    @Published var destinationCoordinate: CLLocationCoordinate2D?
+    private var destinationName = "Tujuan"
+    private var offRouteCount = 0
+    private var lastReroute = Date.distantPast
+    private var isRerouting = false
 
     private let locationManager = CLLocationManager()
     private var currentLocation: CLLocation?
@@ -72,6 +79,7 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         steps = []; stepIndex = 0
         instruction = "Siap jalan?"
         distanceText = ""; etaText = "--:--"; remainingText = "- km"
+                routePolyline = nil; destinationCoordinate = nil
         status = "Lokasi OK, masukkan tujuan"
     }
 
@@ -140,26 +148,57 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     private func calculateRoute(to coordinate: CLLocationCoordinate2D, name: String) {
         guard let loc = currentLocation else { return }
+                destinationCoordinate = coordinate
+        destinationName = name
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: loc.coordinate))
         let dest = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
         dest.name = name
         request.destination = dest
         request.transportType = .automobile
+                if isMotorMode, #available(iOS 16.0, *) {
+            request.tollPreference = .avoid
+            request.highwayPreference = .avoid
+        }
         MKDirections(request: request).calculate { [weak self] response, error in
             guard let self else { return }
             guard let route = response?.routes.first else {
+                                self.isRerouting = false
                 self.status = "Rute gagal: \(error?.localizedDescription ?? "tidak diketahui")"; return
             }
             self.steps = route.steps.filter { !$0.instructions.isEmpty }
             self.stepIndex = 0
             self.totalDistance = route.distance
             self.totalTime = route.expectedTravelTime
+                                                              self.routePolyline = route.polyline
+            self.offRouteCount = 0
+            self.isRerouting = false
             self.isNavigating = true
             self.status = "Navigasi jalan: \(name)"
             self.showCurrentStep()
             if let loc = self.currentLocation { self.updateProgress(location: loc) }
         }
+    }
+    
+    private func reroute() {
+        guard let dest = destinationCoordinate, !isRerouting else { return }
+        guard Date().timeIntervalSince(lastReroute) > 20 else { return }
+        lastReroute = Date(); isRerouting = true; offRouteCount = 0
+        status = "Keluar rute, mencari rute baru..."
+        sendNotification(title: "↪️ Rute ulang", body: "Kamu keluar jalur, rute baru dihitung")
+        calculateRoute(to: dest, name: destinationName)
+    }
+
+    private func distanceToCurrentStep(location: CLLocation) -> Double {
+        guard stepIndex < steps.count else { return 0 }
+        let line = steps[stepIndex].polyline
+        var best = Double.greatestFiniteMagnitude
+        let points = line.points()
+        for i in 0..<line.pointCount {
+            let c = points[i].coordinate
+            best = min(best, location.distance(from: CLLocation(latitude: c.latitude, longitude: c.longitude)))
+        }
+        return best
     }
 
     private func endCoordinate(of step: MKRoute.Step) -> CLLocationCoordinate2D {
@@ -177,6 +216,12 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             stepIndex += 1
             showCurrentStep()
             return
+        }
+                if location.horizontalAccuracy >= 0, location.horizontalAccuracy < 40 {
+            if distanceToCurrentStep(location: location) > 70 {
+                offRouteCount += 1
+                if offRouteCount >= 3 { reroute(); return }
+            } else { offRouteCount = 0 }
         }
 
         for threshold in [200, 100, 50] {
@@ -242,7 +287,7 @@ struct ContentView: View {
             LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16),
                                     Color(red: 0.02, green: 0.25, blue: 0.22)],
                            startPoint: .top, endPoint: .bottom).ignoresSafeArea()
-            VStack(spacing: 18) {
+                        ScrollView { VStack(spacing: 18) {
                 HStack(spacing: 10) {
                     Image(systemName: "location.north.circle.fill").font(.system(size: 34)).foregroundColor(.green)
                     Text("BandNav").font(.system(size: 34, weight: .bold)).foregroundColor(.white)
@@ -253,6 +298,8 @@ struct ContentView: View {
                     Text(nav.status).font(.subheadline).foregroundColor(.white.opacity(0.85)).lineLimit(2)
                     Spacer()
                 }
+                                RouteMapView(polyline: nav.routePolyline, destination: nav.destinationCoordinate)
+                    .frame(height: 220).cornerRadius(24)
                 VStack(spacing: 10) {
                     Image(systemName: nav.isNavigating ? "arrow.triangle.turn.up.right.diamond.fill" : "map.fill")
                         .font(.system(size: 44)).foregroundColor(.green)
@@ -282,6 +329,9 @@ struct ContentView: View {
                     }
                 }
                 .padding(16).background(Color.white.opacity(0.12)).cornerRadius(16)
+                                Toggle(isOn: $nav.isMotorMode) {
+                    Label("Mode Motor (hindari tol)", systemImage: "motorcycle.fill").foregroundColor(.white)
+                }.tint(.green).padding(16).background(Color.white.opacity(0.12)).cornerRadius(16)
 
                 Text("Tips: cari di Google Maps > Bagikan > Salin link > pencet ikon tempel")
                     .font(.caption).foregroundColor(.white.opacity(0.6)).multilineTextAlignment(.center)
@@ -300,7 +350,7 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-            }.padding(20)
+                        }.padding(20) }
         }.preferredColorScheme(.dark)
     }
 
@@ -309,5 +359,42 @@ struct ContentView: View {
             Text(value).font(.title3.bold()).foregroundColor(.white)
             Text(label).font(.caption).foregroundColor(.white.opacity(0.65))
         }.frame(maxWidth: .infinity)
+    }
+}
+
+struct RouteMapView: UIViewRepresentable {
+    var polyline: MKPolyline?
+    var destination: CLLocationCoordinate2D?
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.delegate = context.coordinator
+        map.showsUserLocation = true
+        map.userTrackingMode = .follow
+        return map
+    }
+    func updateUIView(_ map: MKMapView, context: Context) {
+        if map.overlays.compactMap({ $0 as? MKPolyline }).first !== polyline {
+            map.removeOverlays(map.overlays)
+            if let polyline { map.addOverlay(polyline) }
+        }
+        let pins = map.annotations.compactMap { $0 as? MKPointAnnotation }
+        if pins.first?.coordinate.latitude != destination?.latitude {
+            map.removeAnnotations(pins)
+            if let destination {
+                let pin = MKPointAnnotation()
+                pin.coordinate = destination
+                map.addAnnotation(pin)
+            }
+        }
+    }
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            guard let line = overlay as? MKPolyline else { return MKOverlayRenderer(overlay: overlay) }
+            let r = MKPolylineRenderer(polyline: line)
+            r.strokeColor = .systemGreen
+            r.lineWidth = 6
+            return r
+        }
     }
 }
