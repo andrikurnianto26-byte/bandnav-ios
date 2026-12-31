@@ -25,6 +25,7 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var stepIndex = 0
     private var totalDistance: Double = 0
     private var totalTime: Double = 0
+    private var notifiedThresholds: Set<Int> = []
 
     override init() {
         super.init()
@@ -178,13 +179,20 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             return
         }
 
+        for threshold in [200, 100, 50] {
+            if distToTurn <= Double(threshold), !notifiedThresholds.contains(threshold) {
+                notifiedThresholds.insert(threshold)
+                sendNotification("\(threshold) m lagi: \(instruction)")
+                break
+            }
+        }
+
         distanceText = formatDistance(distToTurn)
         let restSteps = steps.dropFirst(stepIndex + 1).reduce(0) { $0 + $1.distance }
         let remaining = distToTurn + restSteps
         remainingText = formatDistance(remaining)
         if totalDistance > 0 {
-            let remainingTime = totalTime * remaining / totalDistance
-            let eta = Date().addingTimeInterval(remainingTime)
+            let eta = Date().addingTimeInterval(totalTime * remaining / totalDistance)
             let f = DateFormatter(); f.dateFormat = "HH:mm"
             etaText = f.string(from: eta)
         }
@@ -201,14 +209,16 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         }
         instruction = steps[stepIndex].instructions
         distanceText = formatDistance(steps[stepIndex].distance)
-        sendNotification("\(distanceText) lagi: \(instruction)")
+        notifiedThresholds = Set([200, 100, 50].filter { Double($0) >= steps[stepIndex].distance })
+        sendNotification("\(distanceText) lagi: \(instruction)", delay: 5)
     }
 
-    private func sendNotification(_ text: String) {
+    private func sendNotification(_ text: String, delay: TimeInterval = 0) {
         let content = UNMutableNotificationContent()
         content.title = "BandNav"; content.body = text; content.sound = .default
+        let trigger = delay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false) : nil
         UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger))
     }
 }
 
