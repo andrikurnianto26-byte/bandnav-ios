@@ -6,27 +6,31 @@ import UIKit
 
 @main
 struct BandNavApp: App {
-    var body: some Scene {
-        WindowGroup { ContentView() }
-    }
+    var body: some Scene { WindowGroup { ContentView() } }
 }
 
 final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var status = "Menunggu lokasi..."
-    @Published var instruction = "-"
+    @Published var instruction = "Siap jalan?"
     @Published var destination = ""
+    @Published var distanceText = ""
+    @Published var etaText = "--:--"
+    @Published var remainingText = "- km"
+    @Published var speedText = "0"
+    @Published var isNavigating = false
 
     private let locationManager = CLLocationManager()
     private var currentLocation: CLLocation?
     private var steps: [MKRoute.Step] = []
     private var stepIndex = 0
-    private var navigating = false
+    private var totalDistance: Double = 0
+    private var totalTime: Double = 0
 
     override init() {
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        locationManager.distanceFilter = 10
+        locationManager.distanceFilter = 5
         locationManager.allowsBackgroundLocationUpdates = true
         locationManager.pausesLocationUpdatesAutomatically = false
         locationManager.requestAlwaysAuthorization()
@@ -37,10 +41,9 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
         currentLocation = loc
-        if !navigating {
-            status = "Lokasi OK, masukkan tujuan"
-        }
-        checkStepProgress(location: loc)
+        speedText = "\(max(0, Int(loc.speed * 3.6)))"
+        if !isNavigating { status = "Lokasi OK, masukkan tujuan" }
+        updateProgress(location: loc)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -58,29 +61,21 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
         guard !input.isEmpty else { status = "Isi tujuan dulu"; return }
         guard currentLocation != nil else { status = "Lokasi belum dapat"; return }
         status = "Mencari tujuan..."
-
-        if input.contains("http") {
-            resolveGoogleMapsLink(input)
-        } else if let coord = parseCoordinate(from: input) {
-            calculateRoute(to: coord, name: "Tujuan")
-        } else {
-            searchPlace(name: input)
-        }
+        if input.contains("http") { resolveGoogleMapsLink(input) }
+        else if let coord = parseCoordinate(from: input) { calculateRoute(to: coord, name: "Tujuan") }
+        else { searchPlace(name: input) }
     }
 
     func stopNavigation() {
-        navigating = false
-        steps = []
-        stepIndex = 0
-        instruction = "-"
+        isNavigating = false
+        steps = []; stepIndex = 0
+        instruction = "Siap jalan?"
+        distanceText = ""; etaText = "--:--"; remainingText = "- km"
         status = "Lokasi OK, masukkan tujuan"
     }
 
     private func resolveGoogleMapsLink(_ link: String) {
-        guard let url = URL(string: link) else {
-            status = "Link tidak valid"
-            return
-        }
+        guard let url = URL(string: link) else { status = "Link tidak valid"; return }
         Task {
             do {
                 let (_, response) = try await URLSession.shared.data(from: url)
@@ -90,14 +85,10 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
                         self.calculateRoute(to: coord, name: "Tujuan dari GMaps")
                     } else if let name = self.extractQueryName(from: finalURL) {
                         self.searchPlace(name: name)
-                    } else {
-                        self.status = "Koordinat tidak ketemu di link itu"
-                    }
+                    } else { self.status = "Koordinat tidak ketemu di link itu" }
                 }
             } catch {
-                await MainActor.run {
-                    self.status = "Gagal buka link: \(error.localizedDescription)"
-                }
+                await MainActor.run { self.status = "Gagal buka link: \(error.localizedDescription)" }
             }
         }
     }
@@ -116,8 +107,7 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
             if let match = regex.firstMatch(in: decoded, range: range),
                let latRange = Range(match.range(at: 1), in: decoded),
                let lngRange = Range(match.range(at: 2), in: decoded),
-               let lat = Double(decoded[latRange]),
-               let lng = Double(decoded[lngRange]),
+               let lat = Double(decoded[latRange]), let lng = Double(decoded[lngRange]),
                abs(lat) <= 90, abs(lng) <= 180 {
                 return CLLocationCoordinate2D(latitude: lat, longitude: lng)
             }
@@ -126,25 +116,22 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     private func extractQueryName(from text: String) -> String? {
-        guard let components = URLComponents(string: text),
-              let item = components.queryItems?.first(where: { ["q", "query", "destination"].contains($0.name) }),
-              let value = item.value, !value.isEmpty else { return nil }
-        return value
+        guard let c = URLComponents(string: text),
+              let item = c.queryItems?.first(where: { ["q","query","destination"].contains($0.name) }),
+              let v = item.value, !v.isEmpty else { return nil }
+        return v
     }
 
     private func searchPlace(name: String) {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = name
         if let loc = currentLocation {
-            request.region = MKCoordinateRegion(center: loc.coordinate,
-                                                latitudinalMeters: 50000,
-                                                longitudinalMeters: 50000)
+            request.region = MKCoordinateRegion(center: loc.coordinate, latitudinalMeters: 50000, longitudinalMeters: 50000)
         }
         MKLocalSearch(request: request).start { [weak self] response, _ in
             guard let self else { return }
             guard let item = response?.mapItems.first else {
-                self.status = "Alamat tidak ditemukan, coba tempel link GMaps"
-                return
+                self.status = "Alamat tidak ditemukan, coba tempel link GMaps"; return
             }
             self.calculateRoute(to: item.placemark.coordinate, name: item.name ?? name)
         }
@@ -152,58 +139,76 @@ final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     private func calculateRoute(to coordinate: CLLocationCoordinate2D, name: String) {
         guard let loc = currentLocation else { return }
-        let source = MKMapItem(placemark: MKPlacemark(coordinate: loc.coordinate))
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: loc.coordinate))
         let dest = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
         dest.name = name
-
-        let request = MKDirections.Request()
-        request.source = source
         request.destination = dest
         request.transportType = .automobile
-
         MKDirections(request: request).calculate { [weak self] response, error in
             guard let self else { return }
             guard let route = response?.routes.first else {
-                self.status = "Rute gagal: \(error?.localizedDescription ?? "tidak diketahui")"
-                return
+                self.status = "Rute gagal: \(error?.localizedDescription ?? "tidak diketahui")"; return
             }
             self.steps = route.steps.filter { !$0.instructions.isEmpty }
             self.stepIndex = 0
-            self.navigating = true
+            self.totalDistance = route.distance
+            self.totalTime = route.expectedTravelTime
+            self.isNavigating = true
             self.status = "Navigasi jalan: \(name)"
             self.showCurrentStep()
+            if let loc = self.currentLocation { self.updateProgress(location: loc) }
         }
     }
 
-    private func checkStepProgress(location: CLLocation) {
-        guard navigating, stepIndex < steps.count else { return }
-        let stepCoord = steps[stepIndex].polyline.coordinate
-        let stepLoc = CLLocation(latitude: stepCoord.latitude, longitude: stepCoord.longitude)
-        if location.distance(from: stepLoc) < 30, stepIndex + 1 < steps.count {
+    private func endCoordinate(of step: MKRoute.Step) -> CLLocationCoordinate2D {
+        let line = step.polyline
+        guard line.pointCount > 0 else { return line.coordinate }
+        return line.points()[line.pointCount - 1].coordinate
+    }
+
+    private func updateProgress(location: CLLocation) {
+        guard isNavigating, stepIndex < steps.count else { return }
+        let end = endCoordinate(of: steps[stepIndex])
+        let distToTurn = location.distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
+
+        if distToTurn < 25, stepIndex + 1 < steps.count {
             stepIndex += 1
             showCurrentStep()
+            return
         }
+
+        distanceText = formatDistance(distToTurn)
+        let restSteps = steps.dropFirst(stepIndex + 1).reduce(0) { $0 + $1.distance }
+        let remaining = distToTurn + restSteps
+        remainingText = formatDistance(remaining)
+        if totalDistance > 0 {
+            let remainingTime = totalTime * remaining / totalDistance
+            let eta = Date().addingTimeInterval(remainingTime)
+            let f = DateFormatter(); f.dateFormat = "HH:mm"
+            etaText = f.string(from: eta)
+        }
+    }
+
+    private func formatDistance(_ d: Double) -> String {
+        d >= 1000 ? String(format: "%.1f km", d / 1000) : "\(Int(d)) m"
     }
 
     private func showCurrentStep() {
         guard stepIndex < steps.count else {
-            instruction = "Sampai tujuan"
-            sendNotification("Sampai tujuan")
-            return
+            instruction = "Sampai tujuan"; distanceText = ""
+            sendNotification("Sampai tujuan"); return
         }
         instruction = steps[stepIndex].instructions
-        sendNotification(instruction)
+        distanceText = formatDistance(steps[stepIndex].distance)
+        sendNotification("\(distanceText) lagi: \(instruction)")
     }
 
     private func sendNotification(_ text: String) {
         let content = UNMutableNotificationContent()
-        content.title = "BandNav"
-        content.body = text
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString,
-                                            content: content,
-                                            trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        content.title = "BandNav"; content.body = text; content.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 }
 
@@ -211,27 +216,76 @@ struct ContentView: View {
     @StateObject private var nav = NavManager()
 
     var body: some View {
-        VStack(spacing: 16) {
-            Text("BandNav").font(.largeTitle).bold()
-            Text(nav.status).multilineTextAlignment(.center)
-            Text(nav.instruction)
-                .font(.title3).bold()
-                .multilineTextAlignment(.center)
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16),
+                                    Color(red: 0.02, green: 0.25, blue: 0.22)],
+                           startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+            VStack(spacing: 18) {
+                HStack(spacing: 10) {
+                    Image(systemName: "location.north.circle.fill").font(.system(size: 34)).foregroundColor(.green)
+                    Text("BandNav").font(.system(size: 34, weight: .bold)).foregroundColor(.white)
+                    Spacer()
+                }
+                HStack(spacing: 6) {
+                    Circle().fill(nav.isNavigating ? Color.green : Color.orange).frame(width: 9, height: 9)
+                    Text(nav.status).font(.subheadline).foregroundColor(.white.opacity(0.85)).lineLimit(2)
+                    Spacer()
+                }
+                VStack(spacing: 10) {
+                    Image(systemName: nav.isNavigating ? "arrow.triangle.turn.up.right.diamond.fill" : "map.fill")
+                        .font(.system(size: 44)).foregroundColor(.green)
+                    if !nav.distanceText.isEmpty {
+                        Text(nav.distanceText).font(.system(size: 42, weight: .bold)).foregroundColor(.white)
+                    }
+                    Text(nav.instruction).font(.title3.bold()).foregroundColor(.white).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity).padding(24)
+                .background(Color.white.opacity(0.10)).cornerRadius(24)
 
-            TextField("Nama tempat / tempel link GMaps", text: $nav.destination)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
+                HStack {
+                    stat(label: "ETA", value: nav.etaText)
+                    Divider().frame(height: 36).background(Color.white.opacity(0.3))
+                    stat(label: "Sisa jarak", value: nav.remainingText)
+                    Divider().frame(height: 36).background(Color.white.opacity(0.3))
+                    stat(label: "km/jam", value: nav.speedText)
+                }
+                .padding(16).background(Color.white.opacity(0.10)).cornerRadius(20)
 
-            HStack {
-                Button("Tempel") { nav.pasteFromClipboard() }
-                    .buttonStyle(.bordered)
-                Button("Mulai Navigasi") { nav.startNavigation() }
-                    .buttonStyle(.borderedProminent)
-                Button("Berhenti") { nav.stopNavigation() }
-                    .buttonStyle(.bordered)
-            }
-            Spacer()
-        }
-        .padding()
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.white.opacity(0.6))
+                    TextField("Nama tempat / tempel link GMaps", text: $nav.destination)
+                        .foregroundColor(.white).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Button { nav.pasteFromClipboard() } label: {
+                        Image(systemName: "doc.on.clipboard.fill").foregroundColor(.green)
+                    }
+                }
+                .padding(16).background(Color.white.opacity(0.12)).cornerRadius(16)
+
+                Text("Tips: cari di Google Maps > Bagikan > Salin link > pencet ikon tempel")
+                    .font(.caption).foregroundColor(.white.opacity(0.6)).multilineTextAlignment(.center)
+
+                if nav.isNavigating {
+                    Button { nav.stopNavigation() } label: {
+                        Label("Berhenti", systemImage: "stop.circle.fill").font(.headline)
+                            .frame(maxWidth: .infinity).padding(18)
+                            .background(Color.red).foregroundColor(.white).cornerRadius(18)
+                    }
+                } else {
+                    Button { nav.startNavigation() } label: {
+                        Label("Mulai Navigasi", systemImage: "play.circle.fill").font(.headline)
+                            .frame(maxWidth: .infinity).padding(18)
+                            .background(Color.green).foregroundColor(.black).cornerRadius(18)
+                    }
+                }
+                Spacer()
+            }.padding(20)
+        }.preferredColorScheme(.dark)
+    }
+
+    private func stat(label: String, value: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value).font(.title3.bold()).foregroundColor(.white)
+            Text(label).font(.caption).foregroundColor(.white.opacity(0.65))
+        }.frame(maxWidth: .infinity)
     }
 }
