@@ -35,5 +35,9 @@
     <string>BandNav memakai lokasi untuk petunjuk belok.</string>
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
     <string>BandNav memakai lokasi untuk petunjuk belok saat layar terkunci.</string>
+    <key>UIBackgroundModes</key>
+<array>
+<string>location</string>
+</array>
 </dict>
 </plist>
