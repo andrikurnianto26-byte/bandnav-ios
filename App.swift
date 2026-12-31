@@ -1,147 +1,237 @@
 import SwiftUI
-import UserNotifications
-import CoreLocation
 import MapKit
+import CoreLocation
+import UserNotifications
+import UIKit
 
 @main
 struct BandNavApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+    var body: some Scene {
+        WindowGroup { ContentView() }
+    }
 }
 
-class Nav: NSObject, ObservableObject, CLLocationManagerDelegate {
-    let mgr = CLLocationManager()
-    @Published var status = "Mencari lokasi..."
+final class NavManager: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var status = "Menunggu lokasi..."
     @Published var instruction = "-"
-    @Published var navigating = false
-    var here: CLLocation?
-    var ends: [CLLocationCoordinate2D] = []
-    var texts: [String] = []
-    var idx = 0
-    var warned = false
+    @Published var destination = ""
+
+    private let locationManager = CLLocationManager()
+    private var currentLocation: CLLocation?
+    private var steps: [MKRoute.Step] = []
+    private var stepIndex = 0
+    private var navigating = false
 
     override init() {
         super.init()
-        mgr.delegate = self
-        mgr.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        mgr.distanceFilter = 10
-        mgr.activityType = .automotiveNavigation
-        mgr.pausesLocationUpdatesAutomatically = false
-        mgr.requestAlwaysAuthorization()
-        mgr.startUpdatingLocation()
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        locationManager.distanceFilter = 10
+        locationManager.allowsBackgroundLocationUpdates = true
+        locationManager.pausesLocationUpdatesAutomatically = false
+        locationManager.requestAlwaysAuthorization()
+        locationManager.startUpdatingLocation()
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
-        guard let loc = locs.last else { return }
-        here = loc
-        if !navigating { status = "Lokasi OK, masukkan tujuan" }
-        check(loc)
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        currentLocation = loc
+        if !navigating {
+            status = "Lokasi OK, masukkan tujuan"
+        }
+        checkStepProgress(location: loc)
     }
 
-    func notify(_ title: String, _ body: String) {
-        let c = UNMutableNotificationContent()
-        c.title = title; c.body = body; c.sound = .default
-        let t = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: t))
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        status = "GPS error: \(error.localizedDescription)"
     }
 
-    func start(to query: String) {
-        guard let here = here else { status = "Lokasi belum dapat"; return }
-        status = "Mencari \(query)..."
-        let req = MKLocalSearch.Request()
-        req.naturalLanguageQuery = query
-        req.region = MKCoordinateRegion(center: here.coordinate,
-            latitudinalMeters: 50000, longitudinalMeters: 50000)
-        MKLocalSearch(request: req).start { res, _ in
-            guard let item = res?.mapItems.first else {
-                DispatchQueue.main.async { self.status = "Tujuan tidak ketemu" }; return
-            }
-            let dir = MKDirections.Request()
-            dir.source = MKMapItem(placemark: MKPlacemark(coordinate: here.coordinate))
-            dir.destination = item
-            dir.transportType = .automobile
-            MKDirections(request: dir).calculate { resp, _ in
-                DispatchQueue.main.async {
-                    guard let route = resp?.routes.first else {
-                        self.status = "Rute tidak ketemu"; return
+    func pasteFromClipboard() {
+        if let text = UIPasteboard.general.string {
+            destination = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    func startNavigation() {
+        let input = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { status = "Isi tujuan dulu"; return }
+        guard currentLocation != nil else { status = "Lokasi belum dapat"; return }
+        status = "Mencari tujuan..."
+
+        if input.contains("http") {
+            resolveGoogleMapsLink(input)
+        } else if let coord = parseCoordinate(from: input) {
+            calculateRoute(to: coord, name: "Tujuan")
+        } else {
+            searchPlace(name: input)
+        }
+    }
+
+    func stopNavigation() {
+        navigating = false
+        steps = []
+        stepIndex = 0
+        instruction = "-"
+        status = "Lokasi OK, masukkan tujuan"
+    }
+
+    private func resolveGoogleMapsLink(_ link: String) {
+        guard let url = URL(string: link) else {
+            status = "Link tidak valid"
+            return
+        }
+        Task {
+            do {
+                let (_, response) = try await URLSession.shared.data(from: url)
+                let finalURL = response.url?.absoluteString ?? link
+                await MainActor.run {
+                    if let coord = self.parseCoordinate(from: finalURL) {
+                        self.calculateRoute(to: coord, name: "Tujuan dari GMaps")
+                    } else if let name = self.extractQueryName(from: finalURL) {
+                        self.searchPlace(name: name)
+                    } else {
+                        self.status = "Koordinat tidak ketemu di link itu"
                     }
-                    let steps = route.steps.filter { !$0.instructions.isEmpty }
-                    self.texts = steps.map { $0.instructions }
-                    self.ends = steps.map {
-                        $0.polyline.points()[$0.polyline.pointCount - 1].coordinate
-                    }
-                    self.idx = 0; self.warned = false; self.navigating = true
-                    self.mgr.allowsBackgroundLocationUpdates = true
-                    self.instruction = self.texts.first ?? "-"
-                    self.status = "Navigasi jalan: \(item.name ?? query)"
-                    self.notify("BandNav", "Mulai: \(self.instruction)")
+                }
+            } catch {
+                await MainActor.run {
+                    self.status = "Gagal buka link: \(error.localizedDescription)"
                 }
             }
         }
     }
 
-    func check(_ loc: CLLocation) {
-        guard navigating, idx < ends.count else { return }
-        let target = CLLocation(latitude: ends[idx].latitude, longitude: ends[idx].longitude)
-        let d = loc.distance(from: target)
-        let next = idx + 1 < texts.count ? texts[idx + 1] : "Sudah sampai tujuan"
-        instruction = "\(Int(d)) m lagi: \(next)"
-        if d < 300 && !warned {
-            warned = true
-            notify("BandNav", "300 m lagi, \(next)")
-        }
-        if d < 60 {
-            notify("BandNav", "Sekarang, \(next)")
-            idx += 1; warned = false
-            if idx >= ends.count {
-                navigating = false
-                status = "Sampai tujuan"
-                notify("BandNav", "Sudah sampai tujuan")
+    private func parseCoordinate(from text: String) -> CLLocationCoordinate2D? {
+        let decoded = text.removingPercentEncoding ?? text
+        let patterns = [
+            "!3d(-?[0-9]+\\.[0-9]+)!4d(-?[0-9]+\\.[0-9]+)",
+            "@(-?[0-9]+\\.[0-9]+),(-?[0-9]+\\.[0-9]+)",
+            "[?&](?:q|query|destination|daddr)=(-?[0-9]+\\.[0-9]+),(-?[0-9]+\\.[0-9]+)",
+            "^\\s*(-?[0-9]+\\.[0-9]+)\\s*,\\s*(-?[0-9]+\\.[0-9]+)\\s*$"
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(decoded.startIndex..., in: decoded)
+            if let match = regex.firstMatch(in: decoded, range: range),
+               let latRange = Range(match.range(at: 1), in: decoded),
+               let lngRange = Range(match.range(at: 2), in: decoded),
+               let lat = Double(decoded[latRange]),
+               let lng = Double(decoded[lngRange]),
+               abs(lat) <= 90, abs(lng) <= 180 {
+                return CLLocationCoordinate2D(latitude: lat, longitude: lng)
             }
+        }
+        return nil
+    }
+
+    private func extractQueryName(from text: String) -> String? {
+        guard let components = URLComponents(string: text),
+              let item = components.queryItems?.first(where: { ["q", "query", "destination"].contains($0.name) }),
+              let value = item.value, !value.isEmpty else { return nil }
+        return value
+    }
+
+    private func searchPlace(name: String) {
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = name
+        if let loc = currentLocation {
+            request.region = MKCoordinateRegion(center: loc.coordinate,
+                                                latitudinalMeters: 50000,
+                                                longitudinalMeters: 50000)
+        }
+        MKLocalSearch(request: request).start { [weak self] response, _ in
+            guard let self else { return }
+            guard let item = response?.mapItems.first else {
+                self.status = "Alamat tidak ditemukan, coba tempel link GMaps"
+                return
+            }
+            self.calculateRoute(to: item.placemark.coordinate, name: item.name ?? name)
         }
     }
 
-    func stop() {
-        navigating = false
-        mgr.allowsBackgroundLocationUpdates = false
-        status = "Navigasi berhenti"
-        instruction = "-"
+    private func calculateRoute(to coordinate: CLLocationCoordinate2D, name: String) {
+        guard let loc = currentLocation else { return }
+        let source = MKMapItem(placemark: MKPlacemark(coordinate: loc.coordinate))
+        let dest = MKMapItem(placemark: MKPlacemark(coordinate: coordinate))
+        dest.name = name
+
+        let request = MKDirections.Request()
+        request.source = source
+        request.destination = dest
+        request.transportType = .automobile
+
+        MKDirections(request: request).calculate { [weak self] response, error in
+            guard let self else { return }
+            guard let route = response?.routes.first else {
+                self.status = "Rute gagal: \(error?.localizedDescription ?? "tidak diketahui")"
+                return
+            }
+            self.steps = route.steps.filter { !$0.instructions.isEmpty }
+            self.stepIndex = 0
+            self.navigating = true
+            self.status = "Navigasi jalan: \(name)"
+            self.showCurrentStep()
+        }
+    }
+
+    private func checkStepProgress(location: CLLocation) {
+        guard navigating, stepIndex < steps.count else { return }
+        let stepCoord = steps[stepIndex].polyline.coordinate
+        let stepLoc = CLLocation(latitude: stepCoord.latitude, longitude: stepCoord.longitude)
+        if location.distance(from: stepLoc) < 30, stepIndex + 1 < steps.count {
+            stepIndex += 1
+            showCurrentStep()
+        }
+    }
+
+    private func showCurrentStep() {
+        guard stepIndex < steps.count else {
+            instruction = "Sampai tujuan"
+            sendNotification("Sampai tujuan")
+            return
+        }
+        instruction = steps[stepIndex].instructions
+        sendNotification(instruction)
+    }
+
+    private func sendNotification(_ text: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "BandNav"
+        content.body = text
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: UUID().uuidString,
+                                            content: content,
+                                            trigger: nil)
+        UNUserNotificationCenter.current().add(request)
     }
 }
 
 struct ContentView: View {
-    @StateObject var nav = Nav()
-    @State var dest = ""
+    @StateObject private var nav = NavManager()
+
     var body: some View {
         VStack(spacing: 16) {
             Text("BandNav").font(.largeTitle).bold()
             Text(nav.status).multilineTextAlignment(.center)
-            Text(nav.instruction).font(.headline)
+            Text(nav.instruction)
+                .font(.title3).bold()
                 .multilineTextAlignment(.center)
-            TextField("Tujuan, misal: Alun-alun Bandung", text: $dest)
+
+            TextField("Nama tempat / tempel link GMaps", text: $nav.destination)
                 .textFieldStyle(.roundedBorder)
-            Button("Mulai Navigasi") { nav.start(to: dest) }
-                .buttonStyle(.borderedProminent)
-                .disabled(dest.isEmpty)
-            if nav.navigating {
-                Button("Berhenti") { nav.stop() }
+                .autocorrectionDisabled()
+
+            HStack {
+                Button("Tempel") { nav.pasteFromClipboard() }
+                    .buttonStyle(.bordered)
+                Button("Mulai Navigasi") { nav.startNavigation() }
+                    .buttonStyle(.borderedProminent)
+                Button("Berhenti") { nav.stopNavigation() }
                     .buttonStyle(.bordered)
             }
-            Divider()
-            Button("Tes Belok Kanan 300 m") {
-                nav.notify("BandNav", "300 m lagi belok kanan")
-            }
-            Button("Tes Belok Kiri 100 m") {
-                nav.notify("BandNav", "100 m lagi belok kiri")
-            }
-            Button("Tes Lurus") {
-                nav.notify("BandNav", "Lurus terus")
-            }
+            Spacer()
         }
         .padding()
-        .onAppear {
-            UNUserNotificationCenter.current()
-                .requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
-        }
     }
 }
